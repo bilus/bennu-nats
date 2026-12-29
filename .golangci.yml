@@ -13,5 +13,7 @@ linters:
       # A field left out of the server's options keeps the server's default.
       ignore-patterns:
         - ^github\.com/nats-io/nats-server/v2/server\.(Options|ClusterOpts)$
+        # A peer's address has a scheme and a host alone.
+        - ^net/url\.URL$
 run:
   modules-download-mode: readonly

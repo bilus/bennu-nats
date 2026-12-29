@@ -2,6 +2,7 @@ package bennunats_test
 
 import (
 	"errors"
+	"net"
 	"testing"
 	"time"
 
@@ -34,6 +35,16 @@ func runServer() (url string, stop func(), err error) {
 		return "", nil, errors.New("the NATS server did not start within 5 seconds")
 	}
 	return srv.ClientURL(), srv.Shutdown, nil
+}
+
+// loopbackAddress returns a loopback address that no program listens at.
+func loopbackAddress() string {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		panic(err)
+	}
+	defer l.Close() //nolint:errcheck // the listener only reserved the port
+	return l.Addr().String()
 }
 
 // dial returns a bus on the server at url, with a channel of the payloads it receives for the subject.
@@ -144,4 +155,23 @@ func TestDial_errorWithoutServer(t *testing.T) {
 		bus.Close()
 		t.Fatal("Dial of a port without a server returned no error")
 	}
+}
+
+func TestRegisterServer_panicsOnSecondCall(t *testing.T) {
+	// NOTE: The embedded package, imported by the examples, made the process's one registration.
+	defer func() {
+		if recover() == nil {
+			t.Fatal("a second RegisterServer did not panic")
+		}
+	}()
+	bennunats.RegisterServer(func(bennunats.Cluster) (*bennunats.Bus, error) { return nil, errors.New("unused") })
+}
+
+func TestRegisterServer_panicsWithoutFunction(t *testing.T) {
+	defer func() {
+		if recover() == nil {
+			t.Fatal("RegisterServer without a function did not panic")
+		}
+	}()
+	bennunats.RegisterServer(nil)
 }

@@ -3,8 +3,10 @@ package bennunats_test
 import (
 	"fmt"
 	"log"
+	"time"
 
 	bennunats "github.com/bilus/bennu-nats"
+	_ "github.com/bilus/bennu-nats/embedded"
 )
 
 // Every process connects to one NATS server or cluster that runs apart from the
@@ -42,5 +44,55 @@ func ExampleDial() {
 		log.Fatal(err)
 	}
 	fmt.Println(<-got)
+	// Output: hello
+}
+
+// Each process runs its own NATS server, so the application needs no separate one.
+// In production Listen is an address such as "0.0.0.0:6222" and Peers names another process.
+func ExampleServe() {
+	first, second := loopbackAddress(), loopbackAddress()
+
+	// Each of two processes serves once; the second names the first as its peer.
+	sender, err := bennunats.Serve(bennunats.Cluster{Name: "counters", Listen: first, Peers: nil})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer sender.Close()
+	receiver, err := bennunats.Serve(bennunats.Cluster{Name: "counters", Listen: second, Peers: []string{first}})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer receiver.Close()
+
+	// bennu does this part when the bus is given to it:
+	//
+	//	app := bennu.NewApp(bennu.WithBus(bus.Network(sender)))
+	got := make(chan string, 1)
+	unsubscribe, err := receiver.Subscribe("news", func(payload []byte) {
+		select {
+		case got <- string(payload):
+		default:
+		}
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer unsubscribe()
+
+	// The servers join in the background, so the first messages may reach nobody.
+	deadline := time.After(10 * time.Second)
+	for {
+		if err := sender.Publish("news", []byte("hello")); err != nil {
+			log.Fatal(err)
+		}
+		select {
+		case payload := <-got:
+			fmt.Println(payload)
+			return
+		case <-deadline:
+			log.Fatal("the servers did not join within 10 seconds")
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
 	// Output: hello
 }

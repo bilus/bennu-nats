@@ -12,6 +12,7 @@ import (
 
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 
 	bennunats "github.com/bilus/bennu-nats"
 	"github.com/bilus/bennu/pkg/bus"
@@ -314,4 +315,137 @@ func TestRegistryStore_Watch(t *testing.T) {
 	addProcess(t, s, "c", first)
 	time.Sleep(200 * time.Millisecond)
 	assertLines(t, changes, all...)
+}
+
+func TestRegistryStore_Watch_afterInterruption(t *testing.T) {
+	t.Parallel()
+	c := startCluster(t)
+	s, interruptedStore := c.newStore(t, 0), c.newStore(t, 2)
+	renewNode(t, s, "here")
+	renewNode(t, s, "there")
+	addProcess(t, s, "kept", first)
+	removedProcess, forgottenProcess := addProcess(t, s, "removed", first), addProcess(t, s, "forgotten", first)
+	changes, _ := watch(t, interruptedStore)
+	before := changes.snapshot()
+	c.stop(2)
+	// NATS forgets a watch after 30 seconds without a reader, and a removal after an hour.
+	purgeKey(t, c, "bennu-names", "forgotten")
+	purgeKey(t, c, "bennu-nodes", "there")
+	assertEventually(t, func() bool { return s.RemoveProcess(t.Context(), removedProcess) == nil }, "a removal with two servers")
+	addedProcess := addProcess(t, s, "added", second)
+	c.start(t, 2)
+	want := append(before, "no node there",
+		fmt.Sprintf("no removed@%d", addedProcess.Revision-1), fmt.Sprintf("added=<there.2>@%d", addedProcess.Revision), "no forgotten")
+	assertEventually(t, func() bool { return len(changes.snapshot()) >= len(want) }, "the changes %q", want)
+	got := changes.snapshot()
+	for i, line := range got {
+		// NATS no longer knows the revision of this removal. The store has to pass a later one than the name's own.
+		var revision uint64
+		if _, err := fmt.Sscanf(line, "no forgotten@%d", &revision); err == nil && revision > forgottenProcess.Revision {
+			got[i] = "no forgotten"
+		}
+	}
+	slices.Sort(got) // the changes of nodes and of names arrive independently
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Fatalf("the watcher got %q; want %q", got, want)
+	}
+}
+
+// The watches of a client can run on any server, not just on the one that it uses.
+func TestRegistryStore_Watch_afterStopOfAnotherServer(t *testing.T) {
+	t.Parallel()
+	c := startCluster(t)
+	s := c.newStore(t, 0)
+	var logs []*changeLog
+	for range 8 {
+		changes, _ := watch(t, s)
+		logs = append(logs, changes)
+	}
+	stoppedServer := slices.IndexFunc(c.servers, func(srv *server.Server) bool {
+		return srv != c.servers[0] && slices.Contains(watchServers(t, c, "bennu-names"), srv.Name())
+	})
+	if stoppedServer < 0 {
+		t.Fatal("all eight watches run on the client's own server")
+	}
+	c.stop(stoppedServer)
+	var registration bus.Registration
+	assertEventually(t, func() bool {
+		var err error
+		registration, _, err = s.AddProcess(t.Context(), "door", first)
+		return err == nil
+	}, "a registration with two servers")
+	for _, changes := range logs {
+		assertLines(t, changes, fmt.Sprintf("door=<here.1>@%d", registration.Revision))
+	}
+}
+
+func TestRegistryStore_Watch_afterLostMessage(t *testing.T) {
+	t.Parallel()
+	c := startCluster(t)
+	s := c.newStore(t, 0)
+	for _, names := range [][]string{{"window"}, {"door", "gate"}} {
+		b := c.dial(t, 1, nats.SetCustomDialer(badLossyDialer{subject: "$KV.bennu-names." + names[0]}))
+		lossyStore, err := bennunats.NewRegistryStore(t.Context(), b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		changes, _ := watch(t, lossyStore)
+		want := changes.snapshot()
+		for _, name := range names {
+			want = append(want, fmt.Sprintf("%s=<here.1>@%d", name, addProcess(t, s, name, first).Revision))
+		}
+		assertLines(t, changes, want...)
+	}
+}
+
+// watchServers returns the names of the servers that run the watches of the bucket.
+func watchServers(t *testing.T, c *cluster, bucket string) (names []string) {
+	t.Helper()
+	watches := openStream(t, c, bucket).ListConsumers(t.Context())
+	for info := range watches.Info() {
+		names = append(names, info.Cluster.Leader)
+	}
+	if err := watches.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return names
+}
+
+// openStream returns the stream behind the bucket, on a new connection to the first server.
+func openStream(t *testing.T, c *cluster, bucket string) (stream jetstream.Stream) {
+	t.Helper()
+	conn, err := nats.Connect("nats://" + c.clients[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(conn.Close)
+	js, err := jetstream.New(conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertEventually(t, func() bool {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		stream, err = js.Stream(ctx, "KV_"+bucket)
+		return err == nil
+	}, "the stream of %s", bucket)
+	return stream
+}
+
+// purgeKey deletes the key and the watches of the bucket, without a trace.
+func purgeKey(t *testing.T, c *cluster, bucket, key string) {
+	t.Helper()
+	stream := openStream(t, c, bucket)
+	assertEventually(t, func() bool {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		watches := stream.ConsumerNames(ctx)
+		for name := range watches.Name() {
+			if err := stream.DeleteConsumer(ctx, name); err != nil && !errors.Is(err, jetstream.ErrConsumerNotFound) {
+				return false
+			}
+		}
+		return watches.Err() == nil && stream.Purge(ctx, jetstream.WithPurgeSubject("$KV."+bucket+"."+key)) == nil
+	}, "a purge of %s", key)
 }

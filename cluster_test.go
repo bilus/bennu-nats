@@ -96,11 +96,26 @@ func (c *cluster) dial(t *testing.T, i int, opts ...nats.Option) *bennunats.Bus 
 // newStore returns a registry store on a connection of its own to the server i.
 func (c *cluster) newStore(t *testing.T, i int, opts ...bennunats.RegistryStoreOption) *bennunats.RegistryStore {
 	t.Helper()
-	store, err := bennunats.NewRegistryStore(t.Context(), c.dial(t, i), opts...)
+	return openStore(t, c.dial(t, i), opts...)
+}
+
+// openStore returns a registry store on the bus.
+func openStore(t *testing.T, b *bennunats.Bus, opts ...bennunats.RegistryStoreOption) *bennunats.RegistryStore {
+	t.Helper()
+	store, err := bennunats.NewRegistryStore(t.Context(), b, opts...)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return store
+}
+
+// isFree reports whether no program listens at the address.
+func isFree(address string) bool {
+	l, err := net.Listen("tcp", address)
+	if err != nil {
+		return false
+	}
+	return l.Close() == nil
 }
 
 func splitAddress(t *testing.T, address string) (host string, port int) {

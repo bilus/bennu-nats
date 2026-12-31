@@ -9,7 +9,7 @@ import (
 )
 
 func TestServe_errorWithoutEmbeddedImport(t *testing.T) {
-	bus, err := bennunats.Serve(bennunats.Cluster{Name: "test", Listen: "127.0.0.1:6222", Peers: nil})
+	bus, err := bennunats.Serve(bennunats.Cluster{Name: "test", Listen: "127.0.0.1:6222", Peers: nil, Server: "", StoreDir: ""})
 	if err == nil {
 		bus.Close()
 		t.Fatal("Serve without the embedded package returned no error")

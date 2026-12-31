@@ -2,6 +2,8 @@ package embedded_test
 
 import (
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -24,7 +26,7 @@ func freeAddress(t *testing.T) string {
 // serve starts a server of the cluster "test" and returns its bus and closes it in the test's cleanup.
 func serve(t *testing.T, listen string, peers ...string) *bennunats.Bus {
 	t.Helper()
-	bus, err := bennunats.Serve(bennunats.Cluster{Name: "test", Listen: listen, Peers: peers})
+	bus, err := bennunats.Serve(bennunats.Cluster{Name: "test", Listen: listen, Peers: peers, Server: "", StoreDir: ""})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,7 +83,7 @@ func TestServe_busesOfPeersExchangeMessages(t *testing.T) {
 
 func TestServe_closedBusFreesListenAddress(t *testing.T) {
 	address := freeAddress(t)
-	bus, err := bennunats.Serve(bennunats.Cluster{Name: "test", Listen: address, Peers: nil})
+	bus, err := bennunats.Serve(bennunats.Cluster{Name: "test", Listen: address, Peers: nil, Server: "", StoreDir: ""})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -106,7 +108,7 @@ func TestServe_errorWhenListenAddressTaken(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer l.Close() //nolint:errcheck // the test ends here
-	bus, err := bennunats.Serve(bennunats.Cluster{Name: "test", Listen: l.Addr().String(), Peers: nil})
+	bus, err := bennunats.Serve(bennunats.Cluster{Name: "test", Listen: l.Addr().String(), Peers: nil, Server: "", StoreDir: ""})
 	if err == nil {
 		bus.Close()
 		t.Fatal("Serve at a taken address returned no error")
@@ -118,10 +120,12 @@ func TestServe_errorOnIncompleteCluster(t *testing.T) {
 		cluster bennunats.Cluster
 		want    string
 	}{
-		"no name":             {bennunats.Cluster{Name: "", Listen: "127.0.0.1:6222", Peers: nil}, "the cluster has no name"},
-		"listen without port": {bennunats.Cluster{Name: "test", Listen: "127.0.0.1", Peers: nil}, "listen address"},
-		"listen at port zero": {bennunats.Cluster{Name: "test", Listen: "127.0.0.1:0", Peers: nil}, "the port is not a number above zero"},
-		"peer without port":   {bennunats.Cluster{Name: "test", Listen: "127.0.0.1:6222", Peers: []string{"app-2.internal"}}, "peer address"},
+		"no name":                   {bennunats.Cluster{Name: "", Listen: "127.0.0.1:6222", Peers: nil, Server: "", StoreDir: ""}, "the cluster has no name"},
+		"listen without port":       {bennunats.Cluster{Name: "test", Listen: "127.0.0.1", Peers: nil, Server: "", StoreDir: ""}, "listen address"},
+		"listen at port zero":       {bennunats.Cluster{Name: "test", Listen: "127.0.0.1:0", Peers: nil, Server: "", StoreDir: ""}, "the port is not a number above zero"},
+		"peer without port":         {bennunats.Cluster{Name: "test", Listen: "127.0.0.1:6222", Peers: []string{"app-2.internal"}, Server: "", StoreDir: ""}, "peer address"},
+		"store without server name": {bennunats.Cluster{Name: "test", Listen: "127.0.0.1:6222", Peers: []string{"app-1:6222", "app-2:6222"}, Server: "", StoreDir: t.TempDir()}, "needs a name in Server"},
+		"store with one peer":       {bennunats.Cluster{Name: "test", Listen: "127.0.0.1:6222", Peers: []string{"app-1:6222"}, Server: "app-0", StoreDir: t.TempDir()}, "needs all its peers, at least 2, not 1"},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -134,5 +138,21 @@ func TestServe_errorOnIncompleteCluster(t *testing.T) {
 				t.Fatalf("Serve = %v; want an error with %q", err, c.want)
 			}
 		})
+	}
+}
+
+func TestServe_errorNamesCauseInStoreDir(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	peers := []string{freeAddress(t), freeAddress(t)}
+	bus, err := bennunats.Serve(bennunats.Cluster{Name: "test", Listen: freeAddress(t), Peers: peers, Server: "app-0", StoreDir: file})
+	if err == nil {
+		bus.Close()
+		t.Fatal("Serve with a file for its StoreDir returned no error")
+	}
+	if want := "Can't start JetStream"; !strings.Contains(err.Error(), want) {
+		t.Fatalf("Serve = %v; want an error with %q", err, want)
 	}
 }

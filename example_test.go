@@ -77,12 +77,12 @@ func ExampleServe() {
 	first, second := loopbackAddress(), loopbackAddress()
 
 	// Each of two processes serves once; the second names the first as its peer.
-	sender, err := bennunats.Serve(bennunats.Cluster{Name: "counters", Listen: first, Peers: nil})
+	sender, err := bennunats.Serve(bennunats.Cluster{Name: "counters", Listen: first, Peers: nil, Server: "", StoreDir: ""})
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer sender.Close()
-	receiver, err := bennunats.Serve(bennunats.Cluster{Name: "counters", Listen: second, Peers: []string{first}})
+	receiver, err := bennunats.Serve(bennunats.Cluster{Name: "counters", Listen: second, Peers: []string{first}, Server: "", StoreDir: ""})
 	if err != nil {
 		log.Fatal(err)
 	}

@@ -15,14 +15,11 @@ type registryNode struct {
 	conflicts  chan bus.NameConflict
 }
 
-// joinRegistry starts a node that uses the server i and that expires two seconds after a crash.
-func joinRegistry(t *testing.T, c *cluster, i int, node string) registryNode {
+// joinRegistry starts a node that expires two seconds after a crash.
+func joinRegistry(t *testing.T, b *bennunats.Bus, node string) registryNode {
 	t.Helper()
-	n := registryNode{Registry: nil, connection: c.dial(t, i), conflicts: make(chan bus.NameConflict, 8)}
-	store, err := bennunats.NewRegistryStore(t.Context(), n.connection, bennunats.WithTTL(2*time.Second))
-	if err != nil {
-		t.Fatal(err)
-	}
+	n := registryNode{Registry: nil, connection: b, conflicts: make(chan bus.NameConflict, 8)}
+	store := openStore(t, b, bennunats.WithTTL(2*time.Second))
 	n.Registry = bus.NetworkRegistry(store, bus.WithRefresh(300*time.Millisecond))
 	leave, err := n.Join(node, func(conflict bus.NameConflict) { n.conflicts <- conflict })
 	if err != nil {
@@ -50,10 +47,29 @@ func (n registryNode) assertRegistered(t *testing.T, name string, want bus.PID) 
 	}, "%s to belong to %v", name, want)
 }
 
+// runOnBothClusters runs the test with two buses of an external cluster, and with two of an embedded one.
+func runOnBothClusters(t *testing.T, test func(t *testing.T, here, there *bennunats.Bus)) {
+	t.Helper()
+	t.Run("external", func(t *testing.T) {
+		t.Parallel()
+		c := startCluster(t)
+		test(t, c.dial(t, 0), c.dial(t, 1))
+	})
+	t.Run("embedded", func(t *testing.T) {
+		t.Parallel()
+		c := startEmbeddedCluster(t)
+		test(t, c.buses[0], c.buses[1])
+	})
+}
+
 func TestRegistryStore_networkRegistryGivesNameToOneProcess(t *testing.T) {
 	t.Parallel()
-	c := startCluster(t)
-	here, there := joinRegistry(t, c, 0, "here"), joinRegistry(t, c, 1, "there")
+	runOnBothClusters(t, testNameOfOneProcess)
+}
+
+func testNameOfOneProcess(t *testing.T, hereBus, thereBus *bennunats.Bus) {
+	t.Helper()
+	here, there := joinRegistry(t, hereBus, "here"), joinRegistry(t, thereBus, "there")
 	if got := here.register(t, "main.Counter/1", first); got != first {
 		t.Fatalf("Register of a free name = %v; want %v", got, first)
 	}
@@ -73,19 +89,27 @@ func TestRegistryStore_networkRegistryGivesNameToOneProcess(t *testing.T) {
 
 func TestRegistryStore_networkRegistryFreesNamesOfCrashedNode(t *testing.T) {
 	t.Parallel()
-	c := startCluster(t)
-	here, there := joinRegistry(t, c, 0, "here"), joinRegistry(t, c, 1, "there")
+	runOnBothClusters(t, testNamesOfCrashedNode)
+}
+
+// With an embedded cluster, the crash takes one of the three servers along.
+func testNamesOfCrashedNode(t *testing.T, hereBus, thereBus *bennunats.Bus) {
+	t.Helper()
+	here, there := joinRegistry(t, hereBus, "here"), joinRegistry(t, thereBus, "there")
 	here.register(t, "main.Counter/1", first)
 	there.assertRegistered(t, "main.Counter/1", first)
 	here.connection.Close()
-	assertEventually(t, func() bool { return there.register(t, "main.Counter/1", second) == second }, "the name of the crashed node")
+	assertEventually(t, func() bool {
+		holder, err := there.Register(t.Context(), "main.Counter/1", second)
+		return err == nil && holder == second
+	}, "the name of the crashed node")
 	there.assertRegistered(t, "main.Counter/1", second)
 }
 
 func TestRegistryStore_networkRegistryAfterInterruption(t *testing.T) {
 	t.Parallel()
 	c := startCluster(t)
-	here, there := joinRegistry(t, c, 2, "here"), joinRegistry(t, c, 1, "there")
+	here, there := joinRegistry(t, c.dial(t, 2), "here"), joinRegistry(t, c.dial(t, 1), "there")
 	secondProcess := bus.PID{Node: "here", ID: 3}
 	here.register(t, "taken", first)
 	here.register(t, "kept", secondProcess)

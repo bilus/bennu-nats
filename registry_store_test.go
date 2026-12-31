@@ -228,3 +228,90 @@ func TestRegistryStore_RenewNode(t *testing.T) {
 		t.Fatal("the store has a node after RemoveNode")
 	}
 }
+
+// changeLog collects the changes that a watcher gets, one line each.
+type changeLog struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (l *changeLog) NodeAdded(node string)   { l.add("node %s", node) }
+func (l *changeLog) NodeRemoved(node string) { l.add("no node %s", node) }
+
+func (l *changeLog) ProcessAdded(r bus.Registration) {
+	l.add("%s=%s@%d", r.Name, r.Process, r.Revision)
+}
+
+func (l *changeLog) ProcessRemoved(name string, revision uint64) { l.add("no %s@%d", name, revision) }
+
+func (l *changeLog) add(format string, args ...any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.lines = append(l.lines, fmt.Sprintf(format, args...))
+}
+
+func (l *changeLog) snapshot() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.lines)
+}
+
+// watch starts a watch of the store and returns the log of its changes.
+func watch(t *testing.T, s *bennunats.RegistryStore) (changes *changeLog, stop func()) {
+	t.Helper()
+	changes = new(changeLog)
+	stop, err := s.Watch(changes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(stop)
+	return changes, stop
+}
+
+// assertLines waits until the log has the lines, and fails the test when it has others.
+func assertLines(t *testing.T, changes *changeLog, want ...string) {
+	t.Helper()
+	assertEventually(t, func() bool { return len(changes.snapshot()) >= len(want) }, "the changes %q", want)
+	if got := changes.snapshot(); !slices.Equal(got, want) {
+		t.Fatalf("the watcher got %q; want %q", got, want)
+	}
+}
+
+func renewNode(t *testing.T, s *bennunats.RegistryStore, node string) {
+	t.Helper()
+	if err := s.RenewNode(t.Context(), node); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRegistryStore_Watch(t *testing.T) {
+	t.Parallel()
+	c := startCluster(t)
+	s, otherStore := c.newStore(t, 0, bennunats.WithTTL(2*time.Second)), c.newStore(t, 1, bennunats.WithTTL(2*time.Second))
+	renewNode(t, s, "here")
+	anyText := "main.Counter/\u00e4 =1*>" // a name can have any text
+	a, b := addProcess(t, s, anyText, first), addProcess(t, s, "b", first)
+	changes, stop := watch(t, otherStore)
+	present := []string{
+		"node here", fmt.Sprintf("%s=<here.1>@%d", anyText, a.Revision), fmt.Sprintf("b=<here.1>@%d", b.Revision),
+	}
+	if got := changes.snapshot(); !slices.Equal(got, present) {
+		t.Fatalf("Watch returned after %q; want %q", got, present)
+	}
+	renewNode(t, s, "here") // no change for a watcher
+	replacement, _, err := s.ReplaceProcess(t.Context(), a, second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RemoveProcess(t.Context(), b); err != nil {
+		t.Fatal(err)
+	}
+	all := append(present, fmt.Sprintf("%s=<there.2>@%d", anyText, replacement.Revision), fmt.Sprintf("no b@%d", replacement.Revision+1))
+	assertLines(t, changes, all...)
+	all = append(all, "no node here") // it expires
+	assertLines(t, changes, all...)
+	stop()
+	addProcess(t, s, "c", first)
+	time.Sleep(200 * time.Millisecond)
+	assertLines(t, changes, all...)
+}

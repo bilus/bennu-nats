@@ -13,7 +13,7 @@ linters:
       # A field left out of these library types keeps the library's default.
       ignore-patterns:
         - ^github\.com/nats-io/nats-server/v2/server\.(Options|ClusterOpts)$
-        - ^github\.com/nats-io/nats\.go/jetstream\.StreamConfig$
+        - ^github\.com/nats-io/nats\.go/jetstream\.(StreamConfig|ConsumerConfig)$
         # A peer's address has a scheme and a host alone.
         - ^net/url\.URL$
 run:

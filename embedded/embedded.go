@@ -70,8 +70,8 @@ func serve(cluster bennunats.Cluster) (*bennunats.Bus, error) {
 // startTimeout limits the wait for the server to listen for its peers.
 const startTimeout = 5 * time.Second
 
-// minStorePeers is the number of peers in the smallest cluster that can hold a registry.
-const minStorePeers = 2
+// minStoreServers is the size of the smallest cluster that can hold a registry.
+const minStoreServers = 3
 
 // serverOptions returns the options of a server for its cluster and for clients that know the token.
 func serverOptions(cluster bennunats.Cluster, token string) (*server.Options, error) {
@@ -95,8 +95,8 @@ func serverOptions(cluster bennunats.Cluster, token string) (*server.Options, er
 		}
 		// NOTE: The NATS server takes the number of routes for the size of a new cluster. With fewer
 		// of them, a large cluster could start as two separate ones.
-		if len(cluster.Peers) < minStorePeers {
-			return nil, fmt.Errorf("embedded: a server with a StoreDir needs all its peers, at least %d, not %d", minStorePeers, len(cluster.Peers))
+		if servers := 1 + len(cluster.Peers); servers < minStoreServers {
+			return nil, fmt.Errorf("embedded: a cluster with a StoreDir needs at least %d servers, not %d; list all the others in Peers", minStoreServers, servers)
 		}
 	}
 	return &server.Options{

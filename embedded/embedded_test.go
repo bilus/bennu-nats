@@ -125,7 +125,7 @@ func TestServe_errorOnIncompleteCluster(t *testing.T) {
 		"listen at port zero":       {bennunats.Cluster{Name: "test", Listen: "127.0.0.1:0", Peers: nil, Server: "", StoreDir: ""}, "the port is not a number above zero"},
 		"peer without port":         {bennunats.Cluster{Name: "test", Listen: "127.0.0.1:6222", Peers: []string{"app-2.internal"}, Server: "", StoreDir: ""}, "peer address"},
 		"store without server name": {bennunats.Cluster{Name: "test", Listen: "127.0.0.1:6222", Peers: []string{"app-1:6222", "app-2:6222"}, Server: "", StoreDir: t.TempDir()}, "needs a name in Server"},
-		"store with one peer":       {bennunats.Cluster{Name: "test", Listen: "127.0.0.1:6222", Peers: []string{"app-1:6222"}, Server: "app-0", StoreDir: t.TempDir()}, "needs all its peers, at least 2, not 1"},
+		"store with one peer":       {bennunats.Cluster{Name: "test", Listen: "127.0.0.1:6222", Peers: []string{"app-1:6222"}, Server: "app-0", StoreDir: t.TempDir()}, "needs at least 3 servers, not 2"},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {

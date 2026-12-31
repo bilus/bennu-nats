@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `NewRegistryStore` keeps actor names in NATS, so a name belongs to one actor in the whole cluster.
 - `WithTTL` sets how long a crashed node keeps its names; the default is 30 seconds.
+- `WithCopies(5)` keeps the registry on five servers, so it survives the loss of two; the default is 3.
+- `WithAttemptTimeout` and `WithRetryPause` set how `NewRegistryStore` repeats its attempts while the servers start.
 - `Cluster.StoreDir` and `Cluster.Server` let three embedded servers or more hold the registry, also after a restart.
 - An error of `Serve` names the server's own error, such as a directory without write access.
 

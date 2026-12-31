@@ -25,7 +25,13 @@ type cluster struct {
 // newCluster returns a cluster of three servers, none of which runs.
 func newCluster(t *testing.T) *cluster {
 	t.Helper()
-	c := &cluster{dir: t.TempDir(), clients: nil, routes: nil, servers: make([]*server.Server, 3)}
+	return newClusterWithSize(t, 3)
+}
+
+// newClusterWithSize returns a cluster of so many servers, none of which runs.
+func newClusterWithSize(t *testing.T, size int) *cluster {
+	t.Helper()
+	c := &cluster{dir: t.TempDir(), clients: nil, routes: nil, servers: make([]*server.Server, size)}
 	for range c.servers {
 		c.clients, c.routes = append(c.clients, loopbackAddress()), append(c.routes, loopbackAddress())
 	}

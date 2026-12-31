@@ -28,6 +28,8 @@ const (
 	// watchHeartbeat is the time between two signs of life from the server behind a watch.
 	// The watch moves to another server after two missing ones.
 	watchHeartbeat = time.Second
+	// reopenPause is the time between two attempts to open a watch again.
+	reopenPause = 100 * time.Millisecond
 	// watchTimeout limits the wait for a new consumer.
 	watchTimeout = 5 * time.Second
 	// consumerTTL is the time after which a server forgets a watch that nobody reads.
@@ -106,7 +108,7 @@ func (w *bucketWatch) reopen(ctx context.Context, cause error) *consumer {
 		}
 		select {
 		case <-ctx.Done():
-		case <-time.After(retryPause):
+		case <-time.After(reopenPause):
 		}
 	}
 }

@@ -15,35 +15,52 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 )
 
-// bucket is a NATS key-value bucket with a copy on three servers.
+// bucket is a NATS key-value bucket with copies on several servers.
 type bucket struct {
 	jetstream.KeyValue
 	stream jetstream.Stream
 	conn   *nats.Conn
 }
 
+// openOptions says how openBucket creates a bucket and waits for its servers.
+type openOptions struct {
+	// copies is the number of servers that store the bucket. Its writes need most of them.
+	copies int
+	// attemptTimeout limits one attempt. A cluster without a leader leaves a request unanswered.
+	attemptTimeout time.Duration
+	// retryPause is the time between two attempts.
+	retryPause time.Duration
+}
+
+// validate returns an error for options that no cluster can satisfy.
+func (o openOptions) validate() error {
+	switch {
+	case o.copies != 3 && o.copies != 5:
+		return fmt.Errorf("the number of copies is %d, but must be 3 or 5", o.copies)
+	case o.attemptTimeout <= 0:
+		return fmt.Errorf("the timeout of an attempt is %v, but must be positive", o.attemptTimeout)
+	case o.retryPause <= 0:
+		return fmt.Errorf("the pause between attempts is %v, but must be positive", o.retryPause)
+	}
+	return nil
+}
+
 const (
-	// copyCount is the number of servers that store a bucket. Its writes need two of them.
-	copyCount = 3
 	// neverExpires is the TTL of a bucket that keeps its keys until their removal.
 	neverExpires time.Duration = 0
-	// attemptTimeout limits one attempt to open a bucket. A cluster without a leader leaves a request unanswered.
-	attemptTimeout = 2 * time.Second
-	// retryPause is the time between two attempts.
-	retryPause = 100 * time.Millisecond
 	// maxKeyLength keeps a key's subject below the 4096 bytes of NATS's protocol line.
 	// A server closes the connection of a client that sends a longer one.
 	maxKeyLength = 2048
 )
 
 // openBucket creates the bucket unless it exists, and waits for its servers until ctx ends.
-func openBucket(ctx context.Context, conn *nats.Conn, name string, ttl time.Duration) (*bucket, error) {
+func openBucket(ctx context.Context, conn *nats.Conn, name string, ttl time.Duration, opts openOptions) (*bucket, error) {
 	js, err := jetstream.New(conn)
 	if err != nil {
 		return nil, err //nolint:wrapcheck // NewRegistryStore names the operation
 	}
 	for attempt := 1; ; attempt++ {
-		kv, stream, err := tryOpenBucket(ctx, js, name, ttl)
+		kv, stream, err := tryOpenBucket(ctx, js, name, ttl, opts)
 		if err == nil {
 			return &bucket{KeyValue: kv, stream: stream, conn: conn}, nil
 		}
@@ -51,20 +68,20 @@ func openBucket(ctx context.Context, conn *nats.Conn, name string, ttl time.Dura
 			return nil, err
 		}
 		if attempt == 1 {
-			log.Printf("bennunats: the registry store waits for %d servers with JetStream: %v", copyCount, err)
+			log.Printf("bennunats: the registry store waits for %d servers with JetStream: %v", opts.copies, err)
 		}
 		select {
 		case <-ctx.Done():
-			return nil, fmt.Errorf("no %d servers with JetStream: %w (last error: %w)", copyCount, ctx.Err(), err)
-		case <-time.After(retryPause):
+			return nil, fmt.Errorf("no %d servers with JetStream: %w (last error: %w)", opts.copies, ctx.Err(), err)
+		case <-time.After(opts.retryPause):
 		}
 	}
 }
 
-func tryOpenBucket(ctx context.Context, js jetstream.JetStream, name string, ttl time.Duration) (jetstream.KeyValue, jetstream.Stream, error) {
-	ctx, cancel := context.WithTimeout(ctx, attemptTimeout)
+func tryOpenBucket(ctx context.Context, js jetstream.JetStream, name string, ttl time.Duration, opts openOptions) (jetstream.KeyValue, jetstream.Stream, error) {
+	ctx, cancel := context.WithTimeout(ctx, opts.attemptTimeout)
 	defer cancel()
-	config := streamConfig(name, ttl)
+	config := streamConfig(name, ttl, opts.copies)
 	if _, err := js.CreateStream(ctx, config); err != nil && !errors.Is(err, jetstream.ErrStreamNameAlreadyInUse) {
 		return nil, nil, err //nolint:wrapcheck // NewRegistryStore names the operation
 	}
@@ -72,8 +89,12 @@ func tryOpenBucket(ctx context.Context, js jetstream.JetStream, name string, ttl
 	if err != nil {
 		return nil, nil, err //nolint:wrapcheck // NewRegistryStore names the operation
 	}
-	if currentTTL := stream.CachedInfo().Config.MaxAge; currentTTL != ttl {
-		return nil, nil, fmt.Errorf("the bucket %s has a TTL of %v, not %v; every process needs the same TTL", name, currentTTL, ttl)
+	current := stream.CachedInfo().Config
+	if current.MaxAge != ttl {
+		return nil, nil, fmt.Errorf("the bucket %s has a TTL of %v, not %v; every process needs the same TTL", name, current.MaxAge, ttl)
+	}
+	if current.Replicas != opts.copies {
+		return nil, nil, fmt.Errorf("the bucket %s has %d copies, not %d; every process needs the same number", name, current.Replicas, opts.copies)
 	}
 	kv, err := js.KeyValue(ctx, name)
 	return kv, stream, err //nolint:wrapcheck // NewRegistryStore names the operation
@@ -97,13 +118,13 @@ func (b *bucket) keys(ctx context.Context) (map[string]struct{}, error) {
 func subjectPrefix(bucket string) string { return "$KV." + bucket + "." }
 
 // streamConfig returns the configuration of the stream behind a key-value bucket.
-func streamConfig(name string, ttl time.Duration) jetstream.StreamConfig {
+func streamConfig(name string, ttl time.Duration, copies int) jetstream.StreamConfig {
 	config := jetstream.StreamConfig{
 		Name:              "KV_" + name,
 		Subjects:          []string{subjectPrefix(name) + ">"},
 		MaxMsgsPerSubject: 1,
 		MaxAge:            ttl,
-		Replicas:          copyCount,
+		Replicas:          copies,
 		Discard:           jetstream.DiscardNew,
 		DenyDelete:        true,
 		AllowRollup:       true,

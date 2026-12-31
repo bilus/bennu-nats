@@ -16,8 +16,9 @@ type RegistryStore struct {
 	// nodes holds a key for each running node, which expires unless the node renews it.
 	nodes *bucket
 	// names maps the name of a process to its PID.
-	names   *bucket
-	nodeTTL time.Duration
+	names       *bucket
+	nodeTTL     time.Duration
+	openOptions openOptions
 }
 
 var _ bus.RegistryStore = (*RegistryStore)(nil)
@@ -27,10 +28,10 @@ type RegistryStoreOption func(*RegistryStore)
 
 // NewRegistryStore returns the registry store of the applications on the bus's NATS account.
 //
-// The store needs a cluster of three NATS servers with JetStream, or more. NewRegistryStore
-// waits for them until ctx ends.
+// The store needs a cluster of three NATS servers with JetStream, or five for WithCopies(5).
+// NewRegistryStore waits for them until ctx ends.
 func NewRegistryStore(ctx context.Context, b *Bus, opts ...RegistryStoreOption) (*RegistryStore, error) {
-	s := &RegistryStore{nodes: nil, names: nil, nodeTTL: defaultNodeTTL}
+	s := &RegistryStore{nodes: nil, names: nil, nodeTTL: defaultNodeTTL, openOptions: defaultOpenOptions}
 	for _, opt := range opts {
 		opt(s)
 	}
@@ -44,6 +45,24 @@ func NewRegistryStore(ctx context.Context, b *Bus, opts ...RegistryStoreOption) 
 // It must be the same in every process.
 func WithTTL(ttl time.Duration) RegistryStoreOption {
 	return func(s *RegistryStore) { s.nodeTTL = ttl }
+}
+
+// WithCopies sets how many servers keep the store: 3, the default, or 5.
+// The store survives the loss of one server with 3 copies, and of two with 5.
+// It must be the same in every process.
+func WithCopies(count int) RegistryStoreOption {
+	return func(s *RegistryStore) { s.openOptions.copies = count }
+}
+
+// WithAttemptTimeout limits each attempt of NewRegistryStore to open the store; the default is 2 seconds.
+// With a timeout shorter than the servers' answer, no attempt succeeds.
+func WithAttemptTimeout(timeout time.Duration) RegistryStoreOption {
+	return func(s *RegistryStore) { s.openOptions.attemptTimeout = timeout }
+}
+
+// WithRetryPause sets the time between two attempts of NewRegistryStore; the default is 100 milliseconds.
+func WithRetryPause(pause time.Duration) RegistryStoreOption {
+	return func(s *RegistryStore) { s.openOptions.retryPause = pause }
 }
 
 // RenewNode implements bus.RegistryStore.
@@ -125,16 +144,21 @@ const (
 	markerTTL = time.Hour
 )
 
+var defaultOpenOptions = openOptions{copies: 3, attemptTimeout: 2 * time.Second, retryPause: 100 * time.Millisecond}
+
 var errNoProcess = errors.New("no process given")
 
 func (s *RegistryStore) openBuckets(ctx context.Context, b *Bus) (err error) {
 	if s.nodeTTL <= 0 {
 		return fmt.Errorf("the TTL of a node is %v, but must be positive", s.nodeTTL)
 	}
-	if s.nodes, err = openBucket(ctx, b.conn, "bennu-nodes", s.nodeTTL); err != nil {
+	if err := s.openOptions.validate(); err != nil {
 		return err
 	}
-	s.names, err = openBucket(ctx, b.conn, "bennu-names", neverExpires)
+	if s.nodes, err = openBucket(ctx, b.conn, "bennu-nodes", s.nodeTTL, s.openOptions); err != nil {
+		return err
+	}
+	s.names, err = openBucket(ctx, b.conn, "bennu-names", neverExpires, s.openOptions)
 	return err
 }
 

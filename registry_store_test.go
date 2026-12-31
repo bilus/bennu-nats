@@ -81,25 +81,98 @@ func TestNewRegistryStore_errors(t *testing.T) {
 		return b
 	}
 	for name, tc := range map[string]struct {
-		bus   *bennunats.Bus
-		ttl   time.Duration
-		waits bool
-		want  string
+		bus    *bennunats.Bus
+		option bennunats.RegistryStoreOption
+		waits  bool
+		want   string
 	}{
-		"another TTL":  {c.dial(t, 1), 20 * time.Second, false, "the bucket bennu-nodes has a TTL of 1m0s, not 20s"},
-		"no TTL":       {c.dial(t, 1), 0, false, "the TTL of a node is 0s, but must be positive"},
-		"closed bus":   {closedBus, time.Minute, false, nats.ErrConnectionClosed.Error()},
-		"no JetStream": {dialServer(false), time.Minute, true, "no 3 servers with JetStream"},
-		"no cluster":   {dialServer(true), time.Minute, false, "replicas > 1 not supported in non-clustered mode"},
+		"another TTL":     {c.dial(t, 1), bennunats.WithTTL(20 * time.Second), false, "the bucket bennu-nodes has a TTL of 1m0s, not 20s"},
+		"no TTL":          {c.dial(t, 1), bennunats.WithTTL(0), false, "the TTL of a node is 0s, but must be positive"},
+		"four copies":     {c.dial(t, 1), bennunats.WithCopies(4), false, "the number of copies is 4, but must be 3 or 5"},
+		"no timeout":      {c.dial(t, 1), bennunats.WithAttemptTimeout(0), false, "the timeout of an attempt is 0s, but must be positive"},
+		"no pause":        {c.dial(t, 1), bennunats.WithRetryPause(0), false, "the pause between attempts is 0s, but must be positive"},
+		"closed bus":      {closedBus, bennunats.WithCopies(3), false, nats.ErrConnectionClosed.Error()},
+		"no JetStream":    {dialServer(false), bennunats.WithCopies(3), true, "no 3 servers with JetStream"},
+		"no five servers": {dialServer(false), bennunats.WithCopies(5), true, "no 5 servers with JetStream"},
+		"no cluster":      {dialServer(true), bennunats.WithCopies(3), false, "replicas > 1 not supported in non-clustered mode"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 			defer cancel()
-			if _, err := bennunats.NewRegistryStore(ctx, tc.bus, bennunats.WithTTL(tc.ttl)); err == nil || !strings.Contains(err.Error(), tc.want) {
+			if _, err := bennunats.NewRegistryStore(ctx, tc.bus, bennunats.WithTTL(time.Minute), tc.option); err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("NewRegistryStore = %v; want an error with %q", err, tc.want)
 			}
 			if waited := ctx.Err() != nil; waited != tc.waits {
 				t.Fatalf("NewRegistryStore waited until its context ended: %v; want %v", waited, tc.waits)
+			}
+		})
+	}
+}
+
+func TestWithCopies_survivesLossOfTwoServers(t *testing.T) {
+	t.Parallel()
+	c := newClusterWithSize(t, 5)
+	for i := range c.servers {
+		c.start(t, i)
+	}
+	s := c.newStore(t, 0, bennunats.WithCopies(5))
+	addProcess(t, s, "door", first)
+	_, err := bennunats.NewRegistryStore(t.Context(), c.dial(t, 1))
+	if want := "the bucket bennu-nodes has 5 copies, not 3"; err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("NewRegistryStore with 3 copies = %v; want an error with %q", err, want)
+	}
+	c.stop(3)
+	c.stop(4)
+	registerAfterLoss(t, s, "window", first)
+	if r, added, err := s.AddProcess(t.Context(), "door", second); r.Process != first || added || err != nil {
+		t.Fatalf("after the loss of two servers the name has %v, %v, %v; want %v", r, added, err, first)
+	}
+}
+
+func TestNewRegistryStore_retries(t *testing.T) {
+	t.Parallel()
+	const long, short = time.Minute, 20 * time.Millisecond
+	for name, tc := range map[string]struct {
+		attemptTimeout, retryPause time.Duration
+		repeats                    bool
+	}{
+		"short timeout and pause": {short, short, true},
+		"long timeout":            {long, short, false},
+		"long pause":              {short, long, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			url := startServer(t)
+			// This subscriber stands in for a cluster without a leader: it takes each request and gives no answer.
+			conn, err := nats.Connect(url)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			requests, err := conn.SubscribeSync("$JS.API.STREAM.CREATE.>")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := conn.Flush(); err != nil {
+				t.Fatal(err)
+			}
+			b, err := bennunats.Dial(url)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer b.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			_, err = bennunats.NewRegistryStore(ctx, b, bennunats.WithAttemptTimeout(tc.attemptTimeout), bennunats.WithRetryPause(tc.retryPause))
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("NewRegistryStore = %v; want %v", err, context.DeadlineExceeded)
+			}
+			count, _, err := requests.Pending()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if count == 0 || (count > 1) != tc.repeats {
+				t.Fatalf("NewRegistryStore made %d attempts in one second; want more than one: %v", count, tc.repeats)
 			}
 		})
 	}

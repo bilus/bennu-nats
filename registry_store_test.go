@@ -3,7 +3,10 @@ package bennunats_test
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -11,7 +14,20 @@ import (
 	"github.com/nats-io/nats.go"
 
 	bennunats "github.com/bilus/bennu-nats"
+	"github.com/bilus/bennu/pkg/bus"
 )
+
+var first, second = bus.PID{Node: "here", ID: 1}, bus.PID{Node: "there", ID: 2}
+
+// addProcess registers the process under a free name.
+func addProcess(t *testing.T, s *bennunats.RegistryStore, name string, process bus.PID) bus.Registration {
+	t.Helper()
+	r, added, err := s.AddProcess(t.Context(), name, process)
+	if err != nil || !added || r.Name != name || r.Process != process {
+		t.Fatalf("AddProcess(%s) = %v, %v, %v; want a registration of %v", name, r, added, err, process)
+	}
+	return r
+}
 
 func TestNewRegistryStore_waitsForThreeServers(t *testing.T) {
 	t.Parallel()
@@ -85,5 +101,130 @@ func TestNewRegistryStore_errors(t *testing.T) {
 				t.Fatalf("NewRegistryStore waited until its context ended: %v; want %v", waited, tc.waits)
 			}
 		})
+	}
+}
+
+func TestRegistryStore_changesPresentRegistrationAlone(t *testing.T) {
+	t.Parallel()
+	c := startCluster(t)
+	s, otherStore := c.newStore(t, 0), c.newStore(t, 1)
+	original := addProcess(t, s, "door", first)
+	if r, added, err := otherStore.AddProcess(t.Context(), "door", second); r != original || added || err != nil {
+		t.Fatalf("AddProcess of a taken name = %v, %v, %v; want %v and false", r, added, err, original)
+	}
+	replacement, replaced, err := otherStore.ReplaceProcess(t.Context(), original, second)
+	if err != nil || !replaced || replacement.Process != second || replacement.Revision <= original.Revision {
+		t.Fatalf("ReplaceProcess = %v, %v, %v; want %v at a later revision", replacement, replaced, err, second)
+	}
+	withoutRevision := bus.Registration{Name: "door", Process: second, Revision: 0}
+	for _, r := range []bus.Registration{original, withoutRevision} {
+		if got, replaced, err := s.ReplaceProcess(t.Context(), r, first); replaced || err != nil {
+			t.Fatalf("ReplaceProcess of %v = %v, %v, %v; want false", r, got, replaced, err)
+		}
+		if err := s.RemoveProcess(t.Context(), r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if r, _, err := s.AddProcess(t.Context(), "door", first); r != replacement || err != nil {
+		t.Fatalf("after RemoveProcess of an old registration the name has %v, %v; want %v", r, err, replacement)
+	}
+	if err := s.RemoveProcess(t.Context(), replacement); err != nil {
+		t.Fatal(err)
+	}
+	neverAdded := bus.Registration{Name: "window", Process: second, Revision: 0}
+	for _, r := range []bus.Registration{replacement, withoutRevision, neverAdded} {
+		if got, replaced, err := s.ReplaceProcess(t.Context(), r, first); replaced || err != nil {
+			t.Fatalf("ReplaceProcess of the absent %v = %v, %v, %v; want false", r, got, replaced, err)
+		}
+	}
+	addProcess(t, s, "door", first)
+}
+
+func TestRegistryStore_AddProcess_concurrentNodes(t *testing.T) {
+	t.Parallel()
+	c := startCluster(t)
+	stores := []*bennunats.RegistryStore{c.newStore(t, 0), c.newStore(t, 1), c.newStore(t, 2)}
+	for round := range 100 {
+		name := fmt.Sprintf("door %d", round/2) // each second round takes a name that has just been removed
+		var added [3]bool
+		var registrations [3]bus.Registration
+		var errs [3]error
+		var wg sync.WaitGroup
+		for i, s := range stores {
+			wg.Go(func() {
+				registrations[i], added[i], errs[i] = s.AddProcess(t.Context(), name, bus.PID{Node: "node", ID: uint64(i + 1)}) //nolint:gosec // i is small
+			})
+		}
+		wg.Wait()
+		if err := errors.Join(errs[:]...); err != nil {
+			t.Fatal(err)
+		}
+		winner := slices.Index(added[:], true)
+		if winner < 0 || slices.Contains(added[winner+1:], true) {
+			t.Fatalf("round %d: AddProcess of three nodes returned %v; want one true", round, added)
+		}
+		for _, r := range registrations {
+			if r != registrations[winner] {
+				t.Fatalf("round %d: the nodes got %v; want the same registration", round, registrations)
+			}
+		}
+		if err := stores[0].RemoveProcess(t.Context(), registrations[winner]); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestRegistryStore_AddProcess_errors(t *testing.T) {
+	t.Parallel()
+	c := startCluster(t)
+	s := c.newStore(t, 0)
+	longestName := strings.Repeat("k", 2048)
+	for _, tc := range []struct {
+		name    string
+		process bus.PID
+	}{{"", first}, {longestName + "k", first}, {strings.Repeat("/", 1000), first}, {"door", bus.PID{Node: "", ID: 0}}} {
+		if r, added, err := s.AddProcess(t.Context(), tc.name, tc.process); err == nil {
+			t.Fatalf("AddProcess(%.10q..., %v) = %v, %v; want an error", tc.name, tc.process, r, added)
+		}
+	}
+	addProcess(t, s, longestName, first) // on the same connection
+}
+
+func TestRegistryStore_RenewNode(t *testing.T) {
+	t.Parallel()
+	c := startCluster(t)
+	s := c.newStore(t, 0, bennunats.WithTTL(2*time.Second))
+	otherStore := c.newStore(t, 1, bennunats.WithTTL(2*time.Second))
+	hasNode := func() bool {
+		t.Helper()
+		known, err := otherStore.HasNode(t.Context(), "here")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return known
+	}
+	renew := func() {
+		t.Helper()
+		if err := s.RenewNode(t.Context(), "here"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if hasNode() {
+		t.Fatal("the store has a node before its first RenewNode")
+	}
+	for range 3 {
+		renew()
+		time.Sleep(time.Second)
+		if !hasNode() {
+			t.Fatal("the store lost a renewed node before its TTL")
+		}
+	}
+	assertEventually(t, func() bool { return !hasNode() }, "the node to expire")
+	renew()
+	if err := s.RemoveNode(t.Context(), "here"); err != nil {
+		t.Fatal(err)
+	}
+	if hasNode() {
+		t.Fatal("the store has a node after RemoveNode")
 	}
 }

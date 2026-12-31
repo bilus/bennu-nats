@@ -115,3 +115,13 @@ func splitAddress(t *testing.T, address string) (host string, port int) {
 	}
 	return host, port
 }
+
+// assertEventually fails the test unless the condition holds within ten seconds.
+func assertEventually(t *testing.T, condition func() bool, format string, args ...any) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); !condition(); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("waited 10 seconds for "+format, args...)
+		}
+	}
+}

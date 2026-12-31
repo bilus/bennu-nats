@@ -2,8 +2,13 @@ package bennunats
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
+
+	"github.com/nats-io/nats.go/jetstream"
+
+	"github.com/bilus/bennu/pkg/bus"
 )
 
 // RegistryStore keeps the names of a cluster's actors in NATS, for bennu's bus.NetworkRegistry.
@@ -39,8 +44,55 @@ func WithTTL(ttl time.Duration) RegistryStoreOption {
 	return func(s *RegistryStore) { s.nodeTTL = ttl }
 }
 
+// RenewNode implements bus.RegistryStore.
+func (s *RegistryStore) RenewNode(ctx context.Context, node string) error {
+	key, err := encodeKey(node)
+	if err == nil {
+		_, err = s.nodes.Put(ctx, key, nil)
+	}
+	return wrapError("renew the node", node, err)
+}
+
+// RemoveNode implements bus.RegistryStore.
+func (s *RegistryStore) RemoveNode(ctx context.Context, node string) error {
+	key, err := encodeKey(node)
+	if err == nil {
+		err = s.nodes.Purge(ctx, key, jetstream.PurgeTTL(markerTTL))
+	}
+	return wrapError("remove the node", node, err)
+}
+
+// HasNode implements bus.RegistryStore.
+func (s *RegistryStore) HasNode(ctx context.Context, node string) (bool, error) {
+	key, err := encodeKey(node)
+	if err == nil {
+		_, err = s.nodes.Get(ctx, key)
+	}
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
+		return false, nil
+	}
+	return err == nil, wrapError("look up the node", node, err)
+}
+
 // NodeTTL implements bus.RegistryStore.
 func (s *RegistryStore) NodeTTL() time.Duration { return s.nodeTTL }
+
+// AddProcess implements bus.RegistryStore.
+func (s *RegistryStore) AddProcess(ctx context.Context, name string, process bus.PID) (r bus.Registration, added bool, err error) {
+	r, added, err = s.addProcess(ctx, name, process)
+	return r, added, wrapError("add the process", name, err)
+}
+
+// ReplaceProcess implements bus.RegistryStore.
+func (s *RegistryStore) ReplaceProcess(ctx context.Context, old bus.Registration, process bus.PID) (r bus.Registration, replaced bool, err error) {
+	r, replaced, err = s.replaceProcess(ctx, old, process)
+	return r, replaced, wrapError("replace the process", old.Name, err)
+}
+
+// RemoveProcess implements bus.RegistryStore.
+func (s *RegistryStore) RemoveProcess(ctx context.Context, r bus.Registration) error {
+	return wrapError("remove the process", r.Name, s.removeProcess(ctx, r))
+}
 
 const (
 	defaultNodeTTL = 30 * time.Second
@@ -48,6 +100,8 @@ const (
 	// a longer partition between the servers has cut off can miss the removal.
 	markerTTL = time.Hour
 )
+
+var errNoProcess = errors.New("no process given")
 
 func (s *RegistryStore) openBuckets(ctx context.Context, b *Bus) (err error) {
 	if s.nodeTTL <= 0 {
@@ -58,4 +112,89 @@ func (s *RegistryStore) openBuckets(ctx context.Context, b *Bus) (err error) {
 	}
 	s.names, err = openBucket(ctx, b.conn, "bennu-names", neverExpires)
 	return err
+}
+
+func (s *RegistryStore) addProcess(ctx context.Context, name string, process bus.PID) (bus.Registration, bool, error) {
+	key, value, err := encodeRegistration(name, process)
+	if err != nil {
+		return bus.Registration{}, false, err
+	}
+	for {
+		revision, err := s.names.Create(ctx, key, value)
+		if err == nil {
+			return bus.Registration{Name: name, Process: process, Revision: revision}, true, nil
+		}
+		if !isConflict(err) {
+			return bus.Registration{}, false, err //nolint:wrapcheck // AddProcess names the operation
+		}
+		entry, err := s.names.Get(ctx, key)
+		if errors.Is(err, jetstream.ErrKeyNotFound) {
+			continue // another node has removed the name in the meantime
+		}
+		if err != nil {
+			return bus.Registration{}, false, err //nolint:wrapcheck // AddProcess names the operation
+		}
+		r, err := decodeRegistration(name, entry.Value(), entry.Revision())
+		return r, false, err
+	}
+}
+
+func (s *RegistryStore) replaceProcess(ctx context.Context, old bus.Registration, process bus.PID) (r bus.Registration, replaced bool, err error) {
+	key, value, err := encodeRegistration(old.Name, process)
+	// NOTE: For jetstream's Update, revision 0 stands for an absent key.
+	if err != nil || old.Revision == 0 {
+		return r, false, err
+	}
+	revision, err := s.names.Update(ctx, key, value, old.Revision)
+	if isConflict(err) {
+		return r, false, nil
+	}
+	if err != nil {
+		return r, false, err //nolint:wrapcheck // ReplaceProcess names the operation
+	}
+	return bus.Registration{Name: old.Name, Process: process, Revision: revision}, true, nil
+}
+
+func (s *RegistryStore) removeProcess(ctx context.Context, r bus.Registration) error {
+	key, err := encodeKey(r.Name)
+	// NOTE: For jetstream's Purge, revision 0 stands for any revision.
+	if err != nil || r.Revision == 0 {
+		return err
+	}
+	err = s.names.Purge(ctx, key, jetstream.LastRevision(r.Revision), jetstream.PurgeTTL(markerTTL))
+	if isConflict(err) {
+		return nil
+	}
+	return err //nolint:wrapcheck // RemoveProcess names the operation
+}
+
+// wrapError adds the operation and the name of its node or process to an error, and returns nil for none.
+func wrapError(operation, name string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("bennunats: registry store: %s %q: %w", operation, name, err)
+}
+
+// encodeRegistration returns the key and the value that register the process under the name.
+func encodeRegistration(name string, process bus.PID) (key string, value []byte, err error) {
+	if process.IsZero() {
+		return "", nil, errNoProcess
+	}
+	if key, err = encodeKey(name); err != nil {
+		return "", nil, err
+	}
+	value, err = process.MarshalText()
+	return key, value, err //nolint:wrapcheck // the caller names the operation
+}
+
+func decodeRegistration(name string, value []byte, revision uint64) (bus.Registration, error) {
+	r := bus.Registration{Name: name, Process: bus.PID{}, Revision: revision}
+	if err := r.Process.UnmarshalText(value); err != nil {
+		return bus.Registration{}, err //nolint:wrapcheck // the error shows the value
+	}
+	if r.Process.IsZero() {
+		return bus.Registration{}, errNoProcess
+	}
+	return r, nil
 }

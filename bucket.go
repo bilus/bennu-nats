@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -29,6 +30,9 @@ const (
 	attemptTimeout = 2 * time.Second
 	// retryPause is the time between two attempts.
 	retryPause = 100 * time.Millisecond
+	// maxKeyLength keeps a key's subject below the 4096 bytes of NATS's protocol line.
+	// A server closes the connection of a client that sends a longer one.
+	maxKeyLength = 2048
 )
 
 // openBucket creates the bucket unless it exists, and waits for its servers until ctx ends.
@@ -118,3 +122,31 @@ var (
 	// cluster not assigned to this server, cluster cannot handle the request.
 	transientCodes = []jetstream.ErrorCode{10005, 10006, 10007, 10009}
 )
+
+// isConflict reports whether a write failed because the key has another revision than the caller expected.
+func isConflict(err error) bool {
+	// A stream with several copies has a code of its own, which ErrKeyExists does not match.
+	var apiErr *jetstream.APIError
+	return errors.Is(err, jetstream.ErrKeyExists) ||
+		errors.As(err, &apiErr) && apiErr.ErrorCode == jetstream.JSErrCodeStreamWrongLastSequenceConstant
+}
+
+// encodeKey returns the name as a key: "/" becomes "=2F", and so does each byte that a key cannot hold.
+func encodeKey(name string) (string, error) {
+	if name == "" {
+		return "", errors.New("the name is empty")
+	}
+	var key strings.Builder
+	for _, c := range []byte(name) {
+		switch {
+		case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z', '0' <= c && c <= '9', c == '-', c == '_':
+			key.WriteByte(c)
+		default:
+			fmt.Fprintf(&key, "=%02X", c)
+		}
+	}
+	if key.Len() > maxKeyLength {
+		return "", fmt.Errorf("the name takes %d bytes as a NATS key, and %d is the limit", key.Len(), maxKeyLength)
+	}
+	return key.String(), nil
+}

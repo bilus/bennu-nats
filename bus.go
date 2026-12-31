@@ -1,4 +1,7 @@
-// Package bennunats sends bennu's topic messages between processes over NATS.
+// Package bennunats connects the processes of a bennu application over NATS.
+//
+// Dial and Serve return the bus for topics and for calls to actors. NewRegistryStore
+// also gives an actor one name in the whole cluster.
 package bennunats
 
 import (

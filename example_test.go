@@ -1,12 +1,14 @@
 package bennunats_test
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"time"
 
 	bennunats "github.com/bilus/bennu-nats"
 	_ "github.com/bilus/bennu-nats/embedded"
+	"github.com/bilus/bennu/pkg/bus"
 )
 
 // Every process connects to one NATS server or cluster that runs apart from the
@@ -45,6 +47,28 @@ func ExampleDial() {
 	}
 	fmt.Println(<-got)
 	// Output: hello
+}
+
+// With a registry store, an actor's name belongs to one actor in the whole cluster.
+// The NATS servers need JetStream, and there must be three of them or more.
+func ExampleNewRegistryStore() {
+	b, err := bennunats.Dial("nats://nats.internal:4222")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer b.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	store, err := bennunats.NewRegistryStore(ctx, b)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	// The application takes both, and the program calls app.Stop before b.Close:
+	//
+	//	app, err := bennu.NewApp(bennu.WithBus(bus.Network(b)), bennu.WithRegistry(registry))
+	registry := bus.NetworkRegistry(store)
+	_ = registry
 }
 
 // Each process runs its own NATS server, so the application needs no separate one.

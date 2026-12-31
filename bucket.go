@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -76,6 +77,20 @@ func tryOpenBucket(ctx context.Context, js jetstream.JetStream, name string, ttl
 	}
 	kv, err := js.KeyValue(ctx, name)
 	return kv, stream, err //nolint:wrapcheck // NewRegistryStore names the operation
+}
+
+// keys returns the keys that the stream's leader has, also those that it remembers as removed.
+func (b *bucket) keys(ctx context.Context) (map[string]struct{}, error) {
+	prefix := subjectPrefix(b.Bucket())
+	info, err := b.stream.Info(ctx, jetstream.WithSubjectFilter(prefix+">"))
+	if err != nil {
+		return nil, err //nolint:wrapcheck // Watch names the operation
+	}
+	keys := make(map[string]struct{}, len(info.State.Subjects))
+	for subject := range info.State.Subjects {
+		keys[strings.TrimPrefix(subject, prefix)] = struct{}{}
+	}
+	return keys, nil
 }
 
 // subjectPrefix returns the part of a key's NATS subject before the key.
@@ -149,4 +164,9 @@ func encodeKey(name string) (string, error) {
 		return "", fmt.Errorf("the name takes %d bytes as a NATS key, and %d is the limit", key.Len(), maxKeyLength)
 	}
 	return key.String(), nil
+}
+
+// decodeKey returns the name that encodeKey got.
+func decodeKey(key string) (string, error) {
+	return url.PathUnescape(strings.ReplaceAll(key, "=", "%")) //nolint:wrapcheck // the error shows the escape
 }

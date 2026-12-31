@@ -20,6 +20,8 @@ type RegistryStore struct {
 	nodeTTL time.Duration
 }
 
+var _ bus.RegistryStore = (*RegistryStore)(nil)
+
 // RegistryStoreOption configures NewRegistryStore.
 type RegistryStoreOption func(*RegistryStore)
 
@@ -92,6 +94,28 @@ func (s *RegistryStore) ReplaceProcess(ctx context.Context, old bus.Registration
 // RemoveProcess implements bus.RegistryStore.
 func (s *RegistryStore) RemoveProcess(ctx context.Context, r bus.Registration) error {
 	return wrapError("remove the process", r.Name, s.removeProcess(ctx, r))
+}
+
+// Watch implements bus.RegistryStore.
+func (s *RegistryStore) Watch(w bus.RegistryWatcher) (stop func(), err error) {
+	ctx, cancel := context.WithCancel(context.Background())
+	// The nodes go first, so the watcher knows the node of each present process.
+	err = s.nodes.watch(ctx, func(c change) {
+		switch {
+		case c.isRemoval:
+			w.NodeRemoved(c.name)
+		case c.isNew: // and no renewal
+			w.NodeAdded(c.name)
+		}
+	})
+	if err == nil {
+		err = s.names.watch(ctx, func(c change) { passProcess(w, c) })
+	}
+	if err != nil {
+		cancel()
+		return nil, fmt.Errorf("bennunats: registry store: watch: %w", err)
+	}
+	return cancel, nil
 }
 
 const (

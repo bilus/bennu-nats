@@ -97,7 +97,14 @@ func tryOpenBucket(ctx context.Context, js jetstream.JetStream, name string, ttl
 		return nil, nil, fmt.Errorf("the bucket %s has %d copies, not %d; every process needs the same number", name, current.Replicas, opts.copies)
 	}
 	kv, err := js.KeyValue(ctx, name)
-	return kv, stream, err //nolint:wrapcheck // NewRegistryStore names the operation
+	if err != nil {
+		return nil, nil, err //nolint:wrapcheck // NewRegistryStore names the operation
+	}
+	// The servers of a new bucket drop each read that comes before its leader is ready.
+	if _, err := kv.Get(ctx, "any"); err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
+		return nil, nil, err //nolint:wrapcheck // NewRegistryStore names the operation
+	}
+	return kv, stream, nil
 }
 
 // keys returns the keys that the stream's leader has, also those that it remembers as removed.

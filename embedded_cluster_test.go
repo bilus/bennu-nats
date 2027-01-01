@@ -4,6 +4,7 @@ import (
 	"context"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -102,6 +103,28 @@ func TestServe_restartedServerHoldsRegistry(t *testing.T) {
 			t.Fatalf("the returned server gives %s to %v, %v, %v; want %v", name, r, added, err, first)
 		}
 	}
+}
+
+func TestNewRegistryStore_answersFirstReadInNewCluster(t *testing.T) {
+	t.Parallel()
+	c := startEmbeddedCluster(t)
+	// The processes open the store at the same time, since only the first ones can read too early.
+	var wg sync.WaitGroup
+	for i, b := range c.buses {
+		wg.Go(func() {
+			s, err := bennunats.NewRegistryStore(t.Context(), b)
+			if err != nil {
+				t.Errorf("process %d: %v", i, err)
+				return
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			if _, err := s.HasNode(ctx, "n"); err != nil {
+				t.Errorf("the first read of process %d: %v", i, err)
+			}
+		})
+	}
+	wg.Wait()
 }
 
 func TestServe_registryOutlivesAllServers(t *testing.T) {

@@ -2,7 +2,10 @@ package bennunats_test
 
 import (
 	"errors"
+	"fmt"
+	"math/rand/v2"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -37,14 +40,32 @@ func runServer() (url string, stop func(), err error) {
 	return srv.ClientURL(), srv.Shutdown, nil
 }
 
-// loopbackAddress returns a loopback address that no program listens at.
+// Linux gives programs without a fixed port one from 32768, and macOS one from 49152.
+// A server of a test can start late or again, so its port lies below both ranges.
+const (
+	firstTestPort = 20000
+	testPortCount = 12000
+)
+
+// testPortOffset counts through the test ports, from a different one in each test process.
+var testPortOffset = func() *atomic.Uint32 {
+	var offset atomic.Uint32
+	offset.Store(rand.Uint32N(testPortCount)) //nolint:gosec // the port is no secret
+	return &offset
+}()
+
+// loopbackAddress returns a loopback address that no program listens at, a different one for each call.
 func loopbackAddress() string {
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		panic(err)
+	for range testPortCount {
+		port := firstTestPort + testPortOffset.Add(1)%testPortCount
+		l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+		if err != nil {
+			continue
+		}
+		defer l.Close() //nolint:errcheck // the listener only checked the port
+		return l.Addr().String()
 	}
-	defer l.Close() //nolint:errcheck // the listener only reserved the port
-	return l.Addr().String()
+	panic("no loopback port is free")
 }
 
 // dial returns a bus on the server at url, with a channel of the payloads it receives for the subject.

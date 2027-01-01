@@ -3,7 +3,7 @@ module github.com/bilus/bennu-nats
 go 1.27.1
 
 require (
-	github.com/bilus/bennu v0.0.3-0.20261231175945-79b34ace0804
+	github.com/bilus/bennu v0.1.0
 	github.com/nats-io/nats-server/v2 v2.15.4
 	github.com/nats-io/nats.go v1.56.0
 )

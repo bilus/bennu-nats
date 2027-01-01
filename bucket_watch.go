@@ -43,11 +43,12 @@ var (
 
 // watch passes the present keys to the function, then returns, and passes each later change until ctx ends.
 func (b *bucket) watch(ctx context.Context, onChange func(change)) error {
-	w := &bucketWatch{bucket: b, onChange: onChange, revisions: map[string]uint64{}, lastRevision: 0}
+	w := &bucketWatch{bucket: b, onChange: onChange, revisions: map[string]uint64{}, lastRevision: 0, isStarted: false}
 	c, err := w.open(ctx)
 	if err != nil {
 		return err
 	}
+	w.isStarted = true
 	go func() {
 		for c != nil {
 			err := w.passChanges(ctx, c)
@@ -65,6 +66,8 @@ type bucketWatch struct {
 	revisions map[string]uint64
 	// lastRevision is the newest one that the watch has received.
 	lastRevision uint64
+	// isStarted is true once onChange has the keys that were present at the start.
+	isStarted bool
 }
 
 // open starts a consumer and passes on the bucket's present state, as far as it is new.
@@ -137,7 +140,8 @@ func (w *bucketWatch) receive(m message) {
 	} else {
 		w.revisions[m.key] = m.revision
 	}
-	if isKnown || !m.isRemoval {
+	// The caller knows its own write from the server's reply, so a removal matters although the watch missed the write.
+	if isKnown || !m.isRemoval || w.isStarted {
 		w.passKey(m.key, change{name: "", value: m.value, revision: m.revision, isRemoval: m.isRemoval, isNew: !isKnown})
 	}
 }

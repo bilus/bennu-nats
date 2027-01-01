@@ -100,7 +100,7 @@ func tryOpenBucket(ctx context.Context, js jetstream.JetStream, name string, ttl
 	if err != nil {
 		return nil, nil, err //nolint:wrapcheck // NewRegistryStore names the operation
 	}
-	// The servers of a new bucket drop each read that comes before its leader is ready.
+	// Only a bucket's leader answers a read, so an answer shows that the new bucket has one.
 	if _, err := kv.Get(ctx, "any"); err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
 		return nil, nil, err //nolint:wrapcheck // NewRegistryStore names the operation
 	}

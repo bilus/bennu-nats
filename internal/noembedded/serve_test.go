@@ -1,5 +1,5 @@
-// Package withoutserver_test checks bennunats in a program that leaves out the embedded package.
-package withoutserver_test
+// Package noembedded_test checks bennunats in a program that leaves out the embedded package.
+package noembedded_test
 
 import (
 	"strings"

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A replica that returns after an interruption registers its names again, also one from just before the interruption.
+
 ## [0.2.0] - 2027-01-01
 
 ### Added

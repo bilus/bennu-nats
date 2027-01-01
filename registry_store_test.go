@@ -472,6 +472,20 @@ func TestRegistryStore_Watch_afterLostMessage(t *testing.T) {
 	}
 }
 
+// The store knows its own registration from the server's reply, although its watch never tells of it.
+func TestRegistryStore_Watch_removalAfterLostRegistration(t *testing.T) {
+	t.Parallel()
+	c := startCluster(t)
+	s := openStore(t, c.dial(t, 1, nats.SetCustomDialer(badLossyDialer{subject: "$KV.bennu-names.door"})))
+	changes, _ := watch(t, s)
+	registration := addProcess(t, s, "door", first)
+	if err := s.RemoveProcess(t.Context(), registration); err != nil {
+		t.Fatal(err)
+	}
+	removal := fmt.Sprintf("no door@%d", registration.Revision+1)
+	assertEventually(t, func() bool { return slices.Contains(changes.snapshot(), removal) }, "the change %q", removal)
+}
+
 // watchServers returns the names of the servers that run the watches of the bucket.
 func watchServers(t *testing.T, c *cluster, bucket string) (names []string) {
 	t.Helper()
